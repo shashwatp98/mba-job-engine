@@ -1,4 +1,5 @@
 const Anthropic = require('@anthropic-ai/sdk');
+const { retryWithBackoff } = require('./utils.js');
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
@@ -35,17 +36,21 @@ Company: ${company}
 Description:
 ${description}`;
 
-    const message = await anthropic.messages.create({
-      model: 'claude-haiku-5-5', // $0.10/1M input, $0.50/1M output
-      max_tokens: 1000,
-      system: SYSTEM_PROMPT,
-      messages: [
-        {
-          role: 'user',
-          content: userPrompt,
-        },
-      ],
-    });
+    const message = await retryWithBackoff(
+      () =>
+        anthropic.messages.create({
+          model: 'claude-haiku-5-5', // $0.10/1M input, $0.50/1M output
+          max_tokens: 1000,
+          system: SYSTEM_PROMPT,
+          messages: [
+            {
+              role: 'user',
+              content: userPrompt,
+            },
+          ],
+        }),
+      { retries: 3, baseDelayMs: 1500, label: `anthropic.evaluateJob:${title}` }
+    );
 
     const rawText = message.content
       .filter((block) => block.type === 'text')

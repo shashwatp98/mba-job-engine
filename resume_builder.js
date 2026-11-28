@@ -3,6 +3,7 @@ const path = require('path');
 const PizZip = require('pizzip');
 const Docxtemplater = require('docxtemplater');
 const Anthropic = require('@anthropic-ai/sdk');
+const { retryWithBackoff } = require('./utils.js');
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
@@ -130,17 +131,21 @@ ${description}
 
 Return JSON that fills every template tag with the most relevant accomplishments from the master resume, tailored to this job.`;
 
-    const message = await anthropic.messages.create({
-      model: 'claude-haiku-5-5', // $0.10/1M input, $0.50/1M output
-      max_tokens: 4000,
-      system: SYSTEM_PROMPT,
-      messages: [
-        {
-          role: 'user',
-          content: userPrompt,
-        },
-      ],
-    });
+    const message = await retryWithBackoff(
+      () =>
+        anthropic.messages.create({
+          model: 'claude-haiku-5-5', // $0.10/1M input, $0.50/1M output
+          max_tokens: 4000,
+          system: SYSTEM_PROMPT,
+          messages: [
+            {
+              role: 'user',
+              content: userPrompt,
+            },
+          ],
+        }),
+      { retries: 3, baseDelayMs: 1500, label: `anthropic.generateResume:${company}` }
+    );
 
     const rawText = message.content
       .filter((block) => block.type === 'text')

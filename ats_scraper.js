@@ -3,6 +3,8 @@
  * Queries public Greenhouse and Lever JSON boards with native fetch() (no Apify credits).
  */
 
+const { retryWithBackoff } = require('./utils.js');
+
 // Verified LIVE public board slugs (probed 2026-11-26).
 // Note: apollo / aresmanagement / blueowl / golubcapital / perellweinberg /
 // moelis / evercore / oaktreecapital / lazard / centerviewpartners /
@@ -226,16 +228,24 @@ function slugToCompanyName(slug) {
 }
 
 async function fetchJson(url) {
-  const response = await fetch(url, {
-    headers: {
-      Accept: 'application/json',
-      'User-Agent': 'mba-job-engine/1.0',
+  return retryWithBackoff(
+    async () => {
+      const response = await fetch(url, {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'mba-job-engine/1.0',
+        },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!response.ok) {
+        const error = new Error(`HTTP ${response.status} for ${url}`);
+        error.status = response.status;
+        throw error;
+      }
+      return response.json();
     },
-  });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} for ${url}`);
-  }
-  return response.json();
+    { retries: 3, baseDelayMs: 1500, label: `ats.fetch:${url}` }
+  );
 }
 
 async function scrapeGreenhouseBoard(slug) {

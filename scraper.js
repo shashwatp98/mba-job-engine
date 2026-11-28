@@ -2,6 +2,7 @@ require('dotenv').config();
 const { ApifyClient } = require('apify-client');
 const { getJobFingerprint } = require('./job_utils.js');
 const { scrapeAtsJobs } = require('./ats_scraper.js');
+const { retryWithBackoff } = require('./utils.js');
 
 const client = new ApifyClient({
   token: process.env.APIFY_API_TOKEN,
@@ -425,9 +426,13 @@ async function scrapeLinkedInTier(tier) {
     autoConvertToAiSearch: true,
   };
 
-  const run = await client.actor('curious_coder/linkedin-jobs-scraper').call(input, {
-    maxItems: tier.count,
-  });
+  const run = await retryWithBackoff(
+    () =>
+      client.actor('curious_coder/linkedin-jobs-scraper').call(input, {
+        maxItems: tier.count,
+      }),
+    { retries: 3, baseDelayMs: 2000, label: `apify.linkedin.${tier.name}` }
+  );
 
   console.log(`LinkedIn tier [${tier.name}] finished (run ID: ${run.id}).`);
   const items = await fetchDatasetItems(run.defaultDatasetId, tier.count);
@@ -488,11 +493,15 @@ async function scrapeGoogleJobs() {
     cleanup_results: true,
   };
 
-  // johnvc requires >= ~$0.09005 minimum per run — clear the floor with $0.20
-  const run = await client.actor('johnvc/google-jobs-scraper').call(input, {
-    maxItems: GOOGLE_JOBS_MAX_ITEMS,
-    maxTotalChargeUsd: GOOGLE_JOBS_MAX_COST_PER_RUN,
-  });
+  // johnvc requires >= ~$0.09005 minimum per run — clear the floor with maxCost
+  const run = await retryWithBackoff(
+    () =>
+      client.actor('johnvc/google-jobs-scraper').call(input, {
+        maxItems: GOOGLE_JOBS_MAX_ITEMS,
+        maxTotalChargeUsd: GOOGLE_JOBS_MAX_COST_PER_RUN,
+      }),
+    { retries: 3, baseDelayMs: 2000, label: 'apify.googleJobs' }
+  );
 
   console.log(`Google Jobs run finished (run ID: ${run.id}). Fetching dataset items...`);
   const items = await fetchDatasetItems(run.defaultDatasetId, GOOGLE_JOBS_MAX_ITEMS);
@@ -521,55 +530,62 @@ async function scrapeGoogleJobs() {
 }
 
 async function scrapeJobs() {
-  try {
-    console.log(
-      'Running 3-prong production scrape: LinkedIn + Google Jobs + Direct ATS ' +
-        `(TEST_MODE=${TEST_MODE})...`
-    );
+  const sourceErrors = [];
+  console.log(
+    'Running 3-prong production scrape: LinkedIn + Google Jobs + Direct ATS ' +
+      `(TEST_MODE=${TEST_MODE})...`
+  );
 
-    const [linkedinJobs, googleJobs, atsJobs] = await Promise.all([
-      (async () => {
-        try {
-          return await scrapeLinkedIn();
-        } catch (error) {
-          console.log('LinkedIn scrape failed.');
-          console.log(`Error: ${error.message}`);
-          return [];
-        }
-      })(),
-      (async () => {
-        try {
-          return await scrapeGoogleJobs();
-        } catch (error) {
-          console.log('Google Jobs scrape failed.');
-          console.log(`Error: ${error.message}`);
-          return [];
-        }
-      })(),
-      (async () => {
-        try {
-          return await scrapeAtsJobs();
-        } catch (error) {
-          console.log('Direct ATS scrape failed.');
-          console.log(`Error: ${error.message}`);
-          return [];
-        }
-      })(),
-    ]);
+  // Independent isolation — one source failing must not block the others
+  const [linkedinJobs, googleJobs, atsJobs] = await Promise.all([
+    (async () => {
+      try {
+        return await scrapeLinkedIn();
+      } catch (error) {
+        console.log('LinkedIn scrape failed.');
+        console.log(`Error: ${error.message}`);
+        sourceErrors.push(`LinkedIn: ${error.message}`);
+        return [];
+      }
+    })(),
+    (async () => {
+      try {
+        return await scrapeGoogleJobs();
+      } catch (error) {
+        console.log('Google Jobs scrape failed.');
+        console.log(`Error: ${error.message}`);
+        sourceErrors.push(`Google Jobs: ${error.message}`);
+        return [];
+      }
+    })(),
+    (async () => {
+      try {
+        return await scrapeAtsJobs();
+      } catch (error) {
+        console.log('Direct ATS scrape failed.');
+        console.log(`Error: ${error.message}`);
+        sourceErrors.push(`Direct ATS: ${error.message}`);
+        return [];
+      }
+    })(),
+  ]);
 
-    const combinedJobs = [...linkedinJobs, ...googleJobs, ...atsJobs];
-    const jobs = dedupeJobs(combinedJobs);
+  const combinedJobs = [...linkedinJobs, ...googleJobs, ...atsJobs];
+  const jobs = dedupeJobs(combinedJobs);
+  const sourceCounts = {
+    linkedin: linkedinJobs.length,
+    google: googleJobs.length,
+    ats: atsJobs.length,
+    combined: combinedJobs.length,
+    unique: jobs.length,
+  };
 
-    console.log(
-      `Successfully fetched ${combinedJobs.length} normalized job(s); ` +
-        `${jobs.length} unique after in-run fingerprint + URL deduplication.`
-    );
-    return jobs;
-  } catch (error) {
-    console.log('Failed to scrape jobs.');
-    console.log(`Error: ${error.message}`);
-    throw error;
-  }
+  console.log(
+    `Successfully fetched ${combinedJobs.length} normalized job(s); ` +
+      `${jobs.length} unique after in-run fingerprint + URL deduplication.`
+  );
+
+  return { jobs, sourceCounts, sourceErrors };
 }
 
 module.exports = {
@@ -581,6 +597,6 @@ module.exports = {
 
 if (require.main === module) {
   scrapeJobs()
-    .then((jobs) => console.log(JSON.stringify(jobs, null, 2)))
+    .then((result) => console.log(JSON.stringify(result, null, 2)))
     .catch(console.error);
 }

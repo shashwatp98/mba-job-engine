@@ -9,7 +9,50 @@ const { addJobToNotion, checkIfJobExists } = require('./notion_helper.js');
 const { getJobFingerprint } = require('./job_utils.js');
 
 const SEEN_JOBS_PATH = path.join(process.cwd(), 'seen_jobs.json');
+const SEEN_JOBS_TMP_PATH = path.join(process.cwd(), 'seen_jobs.json.tmp');
+const TEMPLATE_PATH = path.join(process.cwd(), 'template.backup.docx');
 const BATCH_SIZE = 5;
+const SEEN_JOBS_MAX_ENTRIES = 3000;
+
+const REQUIRED_ENV_VARS = [
+  'APIFY_API_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'NOTION_API_KEY',
+  'NOTION_DATABASE_ID',
+];
+
+/** Shared mutable state for graceful shutdown flush */
+let activeSeenJobs = null;
+let shuttingDown = false;
+
+function validateEnvironment() {
+  const missing = REQUIRED_ENV_VARS.filter((key) => !process.env[key]);
+  if (!fs.existsSync(TEMPLATE_PATH)) {
+    missing.push(`file:${TEMPLATE_PATH}`);
+  }
+
+  if (missing.length === 0) return;
+
+  console.error('Startup validation failed. Missing required configuration:');
+  for (const item of missing) {
+    console.error(`  - ${item}`);
+  }
+  console.error('Exiting with code 1 before spending any API credits.');
+  process.exit(1);
+}
+
+function pruneSeenJobs(seenJobs) {
+  if (Array.isArray(seenJobs.urls) && seenJobs.urls.length > SEEN_JOBS_MAX_ENTRIES) {
+    seenJobs.urls = seenJobs.urls.slice(-SEEN_JOBS_MAX_ENTRIES);
+  }
+  if (
+    Array.isArray(seenJobs.fingerprints) &&
+    seenJobs.fingerprints.length > SEEN_JOBS_MAX_ENTRIES
+  ) {
+    seenJobs.fingerprints = seenJobs.fingerprints.slice(-SEEN_JOBS_MAX_ENTRIES);
+  }
+  return seenJobs;
+}
 
 function loadSeenJobs() {
   try {
@@ -17,18 +60,22 @@ function loadSeenJobs() {
       return { urls: [], fingerprints: [] };
     }
     const raw = JSON.parse(fs.readFileSync(SEEN_JOBS_PATH, 'utf8'));
-    return {
+    return pruneSeenJobs({
       urls: Array.isArray(raw.urls) ? raw.urls : [],
       fingerprints: Array.isArray(raw.fingerprints) ? raw.fingerprints : [],
-    };
+    });
   } catch (error) {
     console.log(`Failed to load seen_jobs.json (${error.message}). Starting fresh.`);
     return { urls: [], fingerprints: [] };
   }
 }
 
+/** Atomic write: tmp file then rename so SIGINT can't leave corrupt JSON */
 function saveSeenJobs(seenJobs) {
-  fs.writeFileSync(SEEN_JOBS_PATH, JSON.stringify(seenJobs, null, 2));
+  pruneSeenJobs(seenJobs);
+  const payload = JSON.stringify(seenJobs, null, 2);
+  fs.writeFileSync(SEEN_JOBS_TMP_PATH, payload);
+  fs.renameSync(SEEN_JOBS_TMP_PATH, SEEN_JOBS_PATH);
 }
 
 function markJobAsSeen(seenJobs, job, { persist = true } = {}) {
@@ -109,7 +156,40 @@ function formatProgress({ current, total, accepted, skipped, startedAt }) {
   return `[${current}/${total} | ${pct}% | Accepted: ${accepted} | Skipped: ${skipped} | ETA: ${etaMin}m]`;
 }
 
-async function processJob(job, seenJobs, readyResumesDir) {
+function formatDuration(ms) {
+  const totalSec = Math.round(ms / 1000);
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return min > 0 ? `${min}m ${sec}s` : `${sec}s`;
+}
+
+function printRunSummary(stats) {
+  console.log('');
+  console.log('========== MBA JOB ENGINE RUN SUMMARY ==========');
+  console.log(`Total execution time:        ${formatDuration(stats.elapsedMs)}`);
+  console.log(`LinkedIn raw jobs:           ${stats.sourceCounts.linkedin}`);
+  console.log(`Google Jobs raw jobs:        ${stats.sourceCounts.google}`);
+  console.log(`Direct ATS raw jobs:         ${stats.sourceCounts.ats}`);
+  console.log(`Unique after dedupe:         ${stats.sourceCounts.unique}`);
+  console.log(`Unseen jobs evaluated:       ${stats.evaluated}`);
+  console.log(`Local title pre-filter skips:${stats.prefilterSkips}`);
+  console.log(`AI rejections:               ${stats.aiRejects}`);
+  console.log(`AI acceptances:              ${stats.aiAccepts}`);
+  console.log(`Notion sync successes:       ${stats.notionSuccesses}`);
+  console.log(`Notion sync failures:        ${stats.notionFailures}`);
+  console.log(`Recoverable errors:          ${stats.recoverableErrors.length}`);
+  if (stats.recoverableErrors.length > 0) {
+    for (const err of stats.recoverableErrors.slice(0, 20)) {
+      console.log(`  - ${err}`);
+    }
+    if (stats.recoverableErrors.length > 20) {
+      console.log(`  ... and ${stats.recoverableErrors.length - 20} more`);
+    }
+  }
+  console.log('================================================');
+}
+
+async function processJob(job, seenJobs, readyResumesDir, stats) {
   const title = job.title || 'Unknown title';
   const company = job.companyName || job.company || 'Unknown company';
   const country = job.country || 'Unknown country';
@@ -119,13 +199,14 @@ async function processJob(job, seenJobs, readyResumesDir) {
     console.log(`Duplicate job skipped: ${title} @ ${company} (${country})`);
     console.log(`Fingerprint: ${fingerprint || 'n/a'}`);
     markJobAsSeen(seenJobs, job, { persist: false });
-    return { status: 'skipped' };
+    return { status: 'duplicate' };
   }
 
   if (isNonTargetTitle(title)) {
     console.log(`Pre-filter skipped (non-target title): ${title} @ ${company} (${country})`);
     markJobAsSeen(seenJobs, job, { persist: false });
-    return { status: 'skipped' };
+    stats.prefilterSkips += 1;
+    return { status: 'prefilter' };
   }
 
   let decision;
@@ -134,10 +215,12 @@ async function processJob(job, seenJobs, readyResumesDir) {
   } catch (error) {
     console.log(`AI evaluation failed for ${title} @ ${company}: ${error.message}`);
     markJobAsSeen(seenJobs, job, { persist: false });
-    return { status: 'skipped' };
+    stats.recoverableErrors.push(`AI evaluate failed: ${title} @ ${company}: ${error.message}`);
+    return { status: 'error' };
   }
 
   markJobAsSeen(seenJobs, job, { persist: false });
+  stats.evaluated += 1;
 
   console.log('----------------------------------------');
   console.log(`Job Title: ${title}`);
@@ -147,8 +230,11 @@ async function processJob(job, seenJobs, readyResumesDir) {
   console.log(`AI Reason: ${decision.reason}`);
 
   if (decision.status !== 'ACCEPT') {
-    return { status: 'skipped' };
+    stats.aiRejects += 1;
+    return { status: 'rejected' };
   }
+
+  stats.aiAccepts += 1;
 
   let resumeFileName = '';
   try {
@@ -165,19 +251,47 @@ async function processJob(job, seenJobs, readyResumesDir) {
     console.log(`Resume generation failed for ${company}; still logging to Notion.`);
     console.log(`Error: ${error.message}`);
     resumeFileName = 'RESUME_GENERATION_FAILED';
+    stats.recoverableErrors.push(`Resume failed: ${company}: ${error.message}`);
   }
 
   try {
     await addJobToNotion({ ...job, country }, decision.reason, resumeFileName);
+    stats.notionSuccesses += 1;
   } catch (error) {
     console.log(`Notion logging failed for ${company}.`);
     console.log(`Error: ${error.message}`);
+    stats.notionFailures += 1;
+    stats.recoverableErrors.push(`Notion failed: ${company}: ${error.message}`);
   }
 
   return { status: 'accepted' };
 }
 
+function installShutdownHandlers() {
+  const flushAndExit = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\nReceived ${signal}. Flushing seen_jobs.json before exit...`);
+    try {
+      if (activeSeenJobs) {
+        saveSeenJobs(activeSeenJobs);
+        console.log('seen_jobs.json flushed successfully.');
+      }
+    } catch (error) {
+      console.error(`Failed to flush seen_jobs.json: ${error.message}`);
+    }
+    process.exit(signal === 'SIGINT' ? 130 : 143);
+  };
+
+  process.on('SIGINT', () => flushAndExit('SIGINT'));
+  process.on('SIGTERM', () => flushAndExit('SIGTERM'));
+}
+
 async function runEngine() {
+  validateEnvironment();
+  installShutdownHandlers();
+
+  const startedAt = Date.now();
   const readyResumesDir = path.join(process.cwd(), 'Ready_Resumes');
   if (!fs.existsSync(readyResumesDir)) {
     fs.mkdirSync(readyResumesDir);
@@ -185,12 +299,42 @@ async function runEngine() {
   }
 
   const seenJobs = loadSeenJobs();
+  activeSeenJobs = seenJobs;
   console.log(
     `Loaded seen history: ${seenJobs.urls.length} URL(s), ` +
-      `${seenJobs.fingerprints.length} fingerprint(s).`
+      `${seenJobs.fingerprints.length} fingerprint(s) (capped at ${SEEN_JOBS_MAX_ENTRIES}).`
   );
 
-  const jobs = await scrapeJobs();
+  const stats = {
+    elapsedMs: 0,
+    sourceCounts: { linkedin: 0, google: 0, ats: 0, unique: 0 },
+    evaluated: 0,
+    prefilterSkips: 0,
+    aiRejects: 0,
+    aiAccepts: 0,
+    notionSuccesses: 0,
+    notionFailures: 0,
+    recoverableErrors: [],
+  };
+
+  let scrapeResult;
+  try {
+    scrapeResult = await scrapeJobs();
+  } catch (error) {
+    console.error(`Fatal scrape failure: ${error.message}`);
+    stats.recoverableErrors.push(`Fatal scrape: ${error.message}`);
+    stats.elapsedMs = Date.now() - startedAt;
+    printRunSummary(stats);
+    saveSeenJobs(seenJobs);
+    process.exit(1);
+  }
+
+  const jobs = scrapeResult.jobs || [];
+  stats.sourceCounts = scrapeResult.sourceCounts || stats.sourceCounts;
+  if (Array.isArray(scrapeResult.sourceErrors)) {
+    stats.recoverableErrors.push(...scrapeResult.sourceErrors);
+  }
+
   const unseenJobs = jobs.filter((job) => !isSeenLocally(seenJobs, job));
   const total = unseenJobs.length;
   console.log(
@@ -201,13 +345,13 @@ async function runEngine() {
   let accepted = 0;
   let skipped = 0;
   let current = 0;
-  const startedAt = Date.now();
 
   for (let i = 0; i < unseenJobs.length; i += BATCH_SIZE) {
-    const batch = unseenJobs.slice(i, i + BATCH_SIZE);
+    if (shuttingDown) break;
 
+    const batch = unseenJobs.slice(i, i + BATCH_SIZE);
     const results = await Promise.all(
-      batch.map((job) => processJob(job, seenJobs, readyResumesDir))
+      batch.map((job) => processJob(job, seenJobs, readyResumesDir, stats))
     );
 
     for (const result of results) {
@@ -217,14 +361,23 @@ async function runEngine() {
     }
 
     saveSeenJobs(seenJobs);
-    console.log(
-      formatProgress({ current, total, accepted, skipped, startedAt })
-    );
+    console.log(formatProgress({ current, total, accepted, skipped, startedAt }));
   }
 
-  console.log(
-    `Done. ${formatProgress({ current, total, accepted, skipped, startedAt })}`
-  );
+  pruneSeenJobs(seenJobs);
+  saveSeenJobs(seenJobs);
+
+  stats.elapsedMs = Date.now() - startedAt;
+  printRunSummary(stats);
+  console.log(`Done. ${formatProgress({ current, total, accepted, skipped, startedAt })}`);
 }
 
-runEngine();
+runEngine().catch((error) => {
+  console.error(`Unhandled engine failure: ${error.message}`);
+  try {
+    if (activeSeenJobs) saveSeenJobs(activeSeenJobs);
+  } catch (_) {
+    // ignore flush errors on fatal path
+  }
+  process.exit(1);
+});

@@ -11,6 +11,7 @@ const {
   fetchAllNotionJobUrls,
 } = require('./notion_helper.js');
 const { getJobFingerprint } = require('./job_utils.js');
+const { sendDailyDigest } = require('./email_digest.js');
 
 const SEEN_JOBS_PATH = path.join(process.cwd(), 'seen_jobs.json');
 const SEEN_JOBS_TMP_PATH = path.join(process.cwd(), 'seen_jobs.json.tmp');
@@ -343,7 +344,18 @@ async function processJob(job, seenJobs, readyResumesDir, stats) {
     stats.recoverableErrors.push(`Notion failed: ${company}: ${error.message}`);
   }
 
-  return { status: 'accepted' };
+  return {
+    status: 'accepted',
+    acceptedJob: {
+      title,
+      company,
+      country,
+      source: job.source || '',
+      url: job.url || job.jobUrl || '',
+      aiReason: decision.reason || '',
+      resumeFileName,
+    },
+  };
 }
 
 function installShutdownHandlers() {
@@ -441,6 +453,7 @@ async function runEngine() {
   let accepted = 0;
   let skipped = 0;
   let current = 0;
+  const acceptedJobs = [];
 
   for (let i = 0; i < unseenJobs.length; i += BATCH_SIZE) {
     if (shuttingDown) break;
@@ -452,8 +465,12 @@ async function runEngine() {
 
     for (const result of results) {
       current += 1;
-      if (result.status === 'accepted') accepted += 1;
-      else skipped += 1;
+      if (result.status === 'accepted') {
+        accepted += 1;
+        if (result.acceptedJob) acceptedJobs.push(result.acceptedJob);
+      } else {
+        skipped += 1;
+      }
     }
 
     saveSeenJobs(seenJobs);
@@ -462,6 +479,17 @@ async function runEngine() {
 
   pruneSeenJobs(seenJobs);
   saveSeenJobs(seenJobs);
+
+  try {
+    await sendDailyDigest({
+      acceptedJobs,
+      uniqueListingsScanned: stats.sourceCounts.unique || jobs.length,
+      resumesDir: readyResumesDir,
+    });
+  } catch (error) {
+    console.log(`Email digest failed: ${error.message}`);
+    stats.recoverableErrors.push(`Email digest failed: ${error.message}`);
+  }
 
   stats.elapsedMs = Date.now() - startedAt;
   printRunSummary(stats);

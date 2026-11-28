@@ -32,6 +32,47 @@ async function resolveDataSourceId(databaseId) {
   return dataSourceId;
 }
 
+/**
+ * Fetch all existing job URLs from Notion (paginated) for source-of-truth dedupe.
+ */
+async function fetchAllNotionJobUrls() {
+  const databaseId = process.env.NOTION_DATABASE_ID;
+  if (!databaseId) return [];
+
+  const dataSourceId = await resolveDataSourceId(databaseId);
+  const urls = [];
+  let cursor = undefined;
+
+  do {
+    const response = await retryWithBackoff(
+      () =>
+        notion.dataSources.query({
+          data_source_id: dataSourceId,
+          page_size: 100,
+          start_cursor: cursor,
+        }),
+      { retries: 3, baseDelayMs: 1500, label: 'notion.fetchAllJobUrls' }
+    );
+
+    for (const page of response.results || []) {
+      const linkProp = page.properties && page.properties.Link;
+      const url =
+        (linkProp && linkProp.url) ||
+        (linkProp &&
+          Array.isArray(linkProp.rich_text) &&
+          linkProp.rich_text.map((t) => t.plain_text).join('')) ||
+        '';
+      if (url && typeof url === 'string' && url.trim()) {
+        urls.push(url.trim());
+      }
+    }
+
+    cursor = response.has_more ? response.next_cursor : undefined;
+  } while (cursor);
+
+  return urls;
+}
+
 async function checkIfJobExists(job) {
   try {
     const databaseId = process.env.NOTION_DATABASE_ID;
@@ -107,4 +148,4 @@ async function addJobToNotion(job, aiReason, resumeFileName) {
   }
 }
 
-module.exports = { addJobToNotion, checkIfJobExists };
+module.exports = { addJobToNotion, checkIfJobExists, fetchAllNotionJobUrls };

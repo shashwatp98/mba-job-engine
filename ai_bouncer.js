@@ -1,11 +1,17 @@
 const Anthropic = require('@anthropic-ai/sdk');
-const { retryWithBackoff } = require('./utils.js');
+const {
+  retryWithBackoff,
+  wrapUntrustedJobDescription,
+  UNTRUSTED_DATA_SYSTEM_NOTE,
+} = require('./utils.js');
 
 const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
 
 const SYSTEM_PROMPT = `You are a ruthless MBA career screener. Evaluate each job against these STRICT rules and decide ACCEPT or REJECT.
+
+${UNTRUSTED_DATA_SYSTEM_NOTE}
 
 Rules (apply in order — any rejection fails the job):
 
@@ -26,15 +32,14 @@ async function evaluateJob(job) {
   try {
     const title = job.title || '';
     const company = job.company || job.companyName || '';
-    // Truncate long legal/EEO footers to cap Haiku input tokens
-    const description = String(job.description || '').slice(0, 5500);
+    const descriptionBlock = wrapUntrustedJobDescription(job.description || '', 5500);
 
     const userPrompt = `Evaluate this job:
 
 Title: ${title}
 Company: ${company}
 Description:
-${description}`;
+${descriptionBlock}`;
 
     const message = await retryWithBackoff(
       () =>

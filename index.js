@@ -5,7 +5,11 @@ const path = require('path');
 const { scrapeJobs } = require('./scraper.js');
 const { evaluateJob } = require('./ai_bouncer.js');
 const { generateResume } = require('./resume_builder.js');
-const { addJobToNotion, checkIfJobExists } = require('./notion_helper.js');
+const {
+  addJobToNotion,
+  checkIfJobExists,
+  fetchAllNotionJobUrls,
+} = require('./notion_helper.js');
 const { getJobFingerprint } = require('./job_utils.js');
 
 const SEEN_JOBS_PATH = path.join(process.cwd(), 'seen_jobs.json');
@@ -13,6 +17,7 @@ const SEEN_JOBS_TMP_PATH = path.join(process.cwd(), 'seen_jobs.json.tmp');
 const TEMPLATE_PATH = path.join(process.cwd(), 'template.backup.docx');
 const BATCH_SIZE = 5;
 const SEEN_JOBS_MAX_ENTRIES = 3000;
+const SILENT_FAILURE_WEEKDAY_LIMIT = 3;
 
 const REQUIRED_ENV_VARS = [
   'APIFY_API_TOKEN',
@@ -57,17 +62,91 @@ function pruneSeenJobs(seenJobs) {
 function loadSeenJobs() {
   try {
     if (!fs.existsSync(SEEN_JOBS_PATH)) {
-      return { urls: [], fingerprints: [] };
+      return { urls: [], fingerprints: [], consecutiveZeroRawWeekdays: 0 };
     }
     const raw = JSON.parse(fs.readFileSync(SEEN_JOBS_PATH, 'utf8'));
     return pruneSeenJobs({
       urls: Array.isArray(raw.urls) ? raw.urls : [],
       fingerprints: Array.isArray(raw.fingerprints) ? raw.fingerprints : [],
+      consecutiveZeroRawWeekdays: Number(raw.consecutiveZeroRawWeekdays) || 0,
     });
   } catch (error) {
     console.log(`Failed to load seen_jobs.json (${error.message}). Starting fresh.`);
-    return { urls: [], fingerprints: [] };
+    return { urls: [], fingerprints: [], consecutiveZeroRawWeekdays: 0 };
   }
+}
+
+function isWeekdayEt() {
+  const day = new Intl.DateTimeFormat('en-US', {
+    weekday: 'short',
+    timeZone: 'America/New_York',
+  }).format(new Date());
+  return !['Sat', 'Sun'].includes(day);
+}
+
+/** Merge Notion Link URLs into local seen set (immutable second dedupe layer). */
+async function mergeNotionUrlsIntoSeen(seenJobs) {
+  try {
+    const notionUrls = await fetchAllNotionJobUrls();
+    let added = 0;
+    for (const url of notionUrls) {
+      if (url && !seenJobs.urls.includes(url)) {
+        seenJobs.urls.push(url);
+        added += 1;
+      }
+    }
+    pruneSeenJobs(seenJobs);
+    console.log(
+      `Notion source-of-truth dedupe: loaded ${notionUrls.length} URL(s), ` +
+        `merged ${added} new into seen set.`
+    );
+  } catch (error) {
+    console.log(
+      `Notion URL sync skipped (local seen_jobs still active): ${error.message}`
+    );
+  }
+}
+
+/**
+ * Dead-man's switch: on Mon–Fri, 0 raw scraped jobs across all sources increments
+ * consecutiveZeroRawWeekdays; 3 consecutive weekday zeros → hard fail for Actions alerts.
+ */
+function updateSilentFailureCounter(seenJobs, sourceCounts) {
+  const rawTotal =
+    Number(sourceCounts.linkedin || 0) +
+    Number(sourceCounts.google || 0) +
+    Number(sourceCounts.ats || 0);
+
+  if (!isWeekdayEt()) {
+    console.log(
+      `Weekend run — silent-failure counter unchanged ` +
+        `(consecutiveZeroRawWeekdays=${seenJobs.consecutiveZeroRawWeekdays || 0}).`
+    );
+    return { rawTotal, tripped: false };
+  }
+
+  if (rawTotal === 0) {
+    seenJobs.consecutiveZeroRawWeekdays =
+      (Number(seenJobs.consecutiveZeroRawWeekdays) || 0) + 1;
+  } else {
+    seenJobs.consecutiveZeroRawWeekdays = 0;
+  }
+
+  const count = seenJobs.consecutiveZeroRawWeekdays || 0;
+  console.log(
+    `Silent-failure counter (weekdays with 0 raw jobs): ${count}/${SILENT_FAILURE_WEEKDAY_LIMIT} ` +
+      `(rawTotal today=${rawTotal}).`
+  );
+
+  if (count >= SILENT_FAILURE_WEEKDAY_LIMIT) {
+    console.error(
+      `SILENT_SCRAPER_FAILURE: ${count} consecutive weekdays with 0 raw jobs ` +
+        `across LinkedIn + Google Jobs + Direct ATS.`
+    );
+    return { rawTotal, tripped: true };
+  }
+
+  return { rawTotal, tripped: false };
 }
 
 /** Atomic write: tmp file then rename so SIGINT can't leave corrupt JSON */
@@ -305,6 +384,9 @@ async function runEngine() {
       `${seenJobs.fingerprints.length} fingerprint(s) (capped at ${SEEN_JOBS_MAX_ENTRIES}).`
   );
 
+  await mergeNotionUrlsIntoSeen(seenJobs);
+  saveSeenJobs(seenJobs);
+
   const stats = {
     elapsedMs: 0,
     sourceCounts: { linkedin: 0, google: 0, ats: 0, unique: 0 },
@@ -323,6 +405,12 @@ async function runEngine() {
   } catch (error) {
     console.error(`Fatal scrape failure: ${error.message}`);
     stats.recoverableErrors.push(`Fatal scrape: ${error.message}`);
+    // Treat total scrape crash as zero-raw for the dead-man's switch
+    const silent = updateSilentFailureCounter(seenJobs, {
+      linkedin: 0,
+      google: 0,
+      ats: 0,
+    });
     stats.elapsedMs = Date.now() - startedAt;
     printRunSummary(stats);
     saveSeenJobs(seenJobs);
@@ -333,6 +421,14 @@ async function runEngine() {
   stats.sourceCounts = scrapeResult.sourceCounts || stats.sourceCounts;
   if (Array.isArray(scrapeResult.sourceErrors)) {
     stats.recoverableErrors.push(...scrapeResult.sourceErrors);
+  }
+
+  const silent = updateSilentFailureCounter(seenJobs, stats.sourceCounts);
+  saveSeenJobs(seenJobs);
+  if (silent.tripped) {
+    stats.elapsedMs = Date.now() - startedAt;
+    printRunSummary(stats);
+    process.exit(1);
   }
 
   const unseenJobs = jobs.filter((job) => !isSeenLocally(seenJobs, job));

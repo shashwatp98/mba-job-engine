@@ -1,0 +1,21 @@
+{
+  "name": "mba-job-engine",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
+    "@notionhq/client": "^5.32.0",
+    "apify-client": "^2.26.1",
+    "docxtemplater": "^3.71.1",
+    "dotenv": "^18.0.10",
+    "pizzip": "^3.3.0"
+  }
+}

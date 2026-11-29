@@ -3,7 +3,7 @@ require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
 const { scrapeJobs } = require('./scraper.js');
-const { evaluateJob } = require('./ai_bouncer.js');
+const { evaluateJob } = require('./llm_filter.js');
 const { generateResume } = require('./resume_builder.js');
 const {
   addJobToNotion,
@@ -187,10 +187,35 @@ function isSeenLocally(seenJobs, job) {
   );
 }
 
+/** Adjacent high-fit titles that should reach Claude (Latent Opportunity path) */
+const LATENT_TITLE_ALLOW_PATTERNS = [
+  /capital solutions/i,
+  /special situations/i,
+  /structured credit/i,
+  /strategic finance/i,
+  /portfolio strategy/i,
+  /corporate finance/i,
+  /principal investments?/i,
+  /credit risk/i,
+  /quantitative macro/i,
+  /macro strategist/i,
+  /\bmacro\b.*\bstrateg/i,
+];
+
+function isLatentOpportunityTitle(title) {
+  const t = String(title || '');
+  return LATENT_TITLE_ALLOW_PATTERNS.some((pattern) => pattern.test(t));
+}
+
 /** $0 local heuristic — skip obvious non-target titles before Claude */
 function isNonTargetTitle(title) {
   const t = String(title || '').toLowerCase();
   if (!t.trim()) return false;
+
+  // Let transferable-skills / latent-opportunity titles through to llm_filter
+  if (isLatentOpportunityTitle(title)) {
+    return false;
+  }
 
   // Standalone Analyst titles — keep Senior Analyst, Analyst/Associate, or any Associate
   if (/\banalyst\b/i.test(t)) {

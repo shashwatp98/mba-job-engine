@@ -1,8 +1,12 @@
 const fs = require('fs');
 const path = require('path');
 const { Resend } = require('resend');
+const { retryWithBackoff } = require('./utils.js');
 
 const FROM_ADDRESS = 'MBA Job Engine <onboarding@resend.dev>';
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024; // 25 MB hard cap
+const ATTACHMENT_LIMIT_NOTE =
+  'Additional resumes exceeded the 25 MB email attachment limit — remaining .docx resumes are available in the GitHub Actions Ready_Resumes artifact and Notion.';
 
 function escapeHtml(value) {
   return String(value || '')
@@ -27,7 +31,7 @@ function groupByCountry(acceptedJobs) {
   return [...groups.entries()].sort(([a], [b]) => a.localeCompare(b));
 }
 
-function buildAcceptedHtml(acceptedJobs) {
+function buildAcceptedHtml(acceptedJobs, { attachmentLimitHit = false } = {}) {
   const sections = groupByCountry(acceptedJobs)
     .map(([country, jobs]) => {
       const rows = jobs
@@ -64,8 +68,13 @@ ${rows}
     })
     .join('\n<br/>\n');
 
+  const limitNote = attachmentLimitHit
+    ? `<p style="color:#b00020;font-weight:bold;">${escapeHtml(ATTACHMENT_LIMIT_NOTE)}</p>`
+    : '';
+
   return `<div style="font-family:Arial,sans-serif;">
 <p>${acceptedJobs.length} new role(s) matched today.</p>
+${limitNote}
 ${sections}
 </div>`;
 }
@@ -77,35 +86,72 @@ function buildEmptyHtml(uniqueListingsScanned) {
 </div>`;
 }
 
+function resolveResumePath(job, resumesDir) {
+  if (job.resumePath && typeof job.resumePath === 'string' && job.resumePath.trim()) {
+    return job.resumePath.trim();
+  }
+
+  const filename = String(
+    job.resumeFilename || job.resumeFileName || ''
+  ).trim();
+  if (!filename || filename === 'RESUME_GENERATION_FAILED') return '';
+
+  if (path.isAbsolute(filename)) return filename;
+  return path.join(resumesDir, path.basename(filename));
+}
+
+/**
+ * Attach only this run's acceptedJobs .docx files (never scan Ready_Resumes/),
+ * capped at 25 MB after Math.ceil(bytes * 1.34) base64 overhead.
+ */
 function collectResumeAttachments(acceptedJobs, resumesDir) {
   const attachments = [];
   const seen = new Set();
+  let cumulativeEncodedBytes = 0;
+  let attachmentLimitHit = false;
 
   for (const job of acceptedJobs) {
-    const filename = String(job.resumeFileName || '').trim();
-    if (!filename || filename === 'RESUME_GENERATION_FAILED') continue;
-    if (seen.has(filename)) continue;
-
-    const filePath = path.isAbsolute(filename)
-      ? filename
-      : path.join(resumesDir, filename);
+    const filePath = resolveResumePath(job, resumesDir);
+    if (!filePath) continue;
+    if (seen.has(filePath)) continue;
     if (!fs.existsSync(filePath)) {
-      console.log(`Email digest: resume attachment missing (${path.basename(filePath)}).`);
+      console.log(
+        `Email digest: resume attachment missing (${path.basename(filePath)}).`
+      );
       continue;
     }
 
-    seen.add(filename);
+    const content = fs.readFileSync(filePath);
+    const encodedBytes = Math.ceil(content.length * 1.34);
+    if (cumulativeEncodedBytes + encodedBytes > MAX_ATTACHMENT_BYTES) {
+      attachmentLimitHit = true;
+      console.log(
+        `Email digest: stopping attachments at ${attachments.length} file(s) — ` +
+          `${path.basename(filePath)} would exceed 25 MB cap.`
+      );
+      break;
+    }
+
+    seen.add(filePath);
+    cumulativeEncodedBytes += encodedBytes;
     attachments.push({
       filename: path.basename(filePath),
-      content: fs.readFileSync(filePath),
+      content,
     });
   }
 
-  return attachments;
+  console.log(
+    `Email digest attachments: ${attachments.length} file(s), ` +
+      `~${Math.round(cumulativeEncodedBytes / (1024 * 1024))} MB encoded` +
+      (attachmentLimitHit ? ' (cap hit)' : '')
+  );
+
+  return { attachments, attachmentLimitHit };
 }
 
 /**
  * Send the daily digest via Resend.
+ * Never logs NOTIFY_EMAIL or RESEND_API_KEY.
  * @param {{ acceptedJobs: Array, uniqueListingsScanned: number, resumesDir?: string }} opts
  */
 async function sendDailyDigest({
@@ -126,9 +172,19 @@ async function sendDailyDigest({
   const dateStamp = formatDateYmd();
   const subject = `MBA Job Engine: ${count} New Role(s) — ${dateStamp}`;
 
+  let attachments = [];
+  let attachmentLimitHit = false;
+
+  if (count > 0) {
+    ({ attachments, attachmentLimitHit } = collectResumeAttachments(
+      acceptedJobs,
+      resumesDir
+    ));
+  }
+
   const html =
     count > 0
-      ? buildAcceptedHtml(acceptedJobs)
+      ? buildAcceptedHtml(acceptedJobs, { attachmentLimitHit })
       : buildEmptyHtml(uniqueListingsScanned);
 
   const payload = {
@@ -138,22 +194,31 @@ async function sendDailyDigest({
     html,
   };
 
-  if (count > 0) {
-    const attachments = collectResumeAttachments(acceptedJobs, resumesDir);
-    if (attachments.length > 0) {
-      payload.attachments = attachments;
-    }
+  if (attachments.length > 0) {
+    payload.attachments = attachments;
   }
 
-  const { data, error } = await resend.emails.send(payload);
-  if (error) {
-    throw new Error(error.message || String(error));
-  }
+  const response = await retryWithBackoff(
+    async () => {
+      const result = await resend.emails.send(payload);
+      if (result?.error) {
+        throw new Error(result.error.message || JSON.stringify(result.error));
+      }
+      return result;
+    },
+    { retries: 3, baseDelayMs: 1500, label: 'resend.emails.send' }
+  );
 
   console.log(
-    `Email digest sent (${count} accepted role(s); message id: ${data && data.id ? data.id : 'n/a'}).`
+    `Email digest sent (${count} accepted role(s); message id: ${
+      response.data && response.data.id ? response.data.id : 'n/a'
+    }).`
   );
-  return { skipped: false, id: data && data.id };
+  return {
+    skipped: false,
+    id: response.data && response.data.id,
+    attachmentLimitHit,
+  };
 }
 
 module.exports = { sendDailyDigest };

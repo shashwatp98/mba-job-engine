@@ -317,6 +317,7 @@ async function processJob(job, seenJobs, readyResumesDir, stats) {
   stats.aiAccepts += 1;
 
   let resumeFileName = '';
+  let resumePath = '';
   try {
     resumeFileName = await generateResume(
       job,
@@ -324,6 +325,7 @@ async function processJob(job, seenJobs, readyResumesDir, stats) {
       './template.backup.docx',
       readyResumesDir
     );
+    resumePath = path.join(readyResumesDir, resumeFileName);
     console.log(
       `A tailored .docx resume was successfully generated for ${company}: ${resumeFileName}`
     );
@@ -331,6 +333,7 @@ async function processJob(job, seenJobs, readyResumesDir, stats) {
     console.log(`Resume generation failed for ${company}; still logging to Notion.`);
     console.log(`Error: ${error.message}`);
     resumeFileName = 'RESUME_GENERATION_FAILED';
+    resumePath = '';
     stats.recoverableErrors.push(`Resume failed: ${company}: ${error.message}`);
   }
 
@@ -354,6 +357,8 @@ async function processJob(job, seenJobs, readyResumesDir, stats) {
       url: job.url || job.jobUrl || '',
       aiReason: decision.reason || '',
       resumeFileName,
+      resumeFilename: resumeFileName,
+      resumePath,
     },
   };
 }
@@ -387,6 +392,23 @@ async function runEngine() {
   if (!fs.existsSync(readyResumesDir)) {
     fs.mkdirSync(readyResumesDir);
     console.log('Created Ready_Resumes folder.');
+  } else {
+    // Per-run isolation — only this run's .docx files should be emailed / uploaded
+    let cleared = 0;
+    for (const name of fs.readdirSync(readyResumesDir)) {
+      if (!name.toLowerCase().endsWith('.docx')) continue;
+      // Skip Word lock files
+      if (name.startsWith('~$')) continue;
+      try {
+        fs.unlinkSync(path.join(readyResumesDir, name));
+        cleared += 1;
+      } catch (error) {
+        console.log(`Could not clear stale resume ${name}: ${error.message}`);
+      }
+    }
+    if (cleared > 0) {
+      console.log(`Cleared ${cleared} stale .docx file(s) from Ready_Resumes/.`);
+    }
   }
 
   const seenJobs = loadSeenJobs();

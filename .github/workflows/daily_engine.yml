@@ -2,7 +2,7 @@ name: Daily MBA Job Engine
 
 on:
   schedule:
-    - cron: '0 13 * * *' # 8:00 AM ET / 13:00 UTC
+    - cron: '0 15 * * *' # 10:00 AM ET / 15:00 UTC
   workflow_dispatch:
 
 concurrency:

@@ -11,7 +11,7 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.14.0",
+    "@anthropic-ai/sdk": "^1.18.0",
     "@notionhq/client": "^5.32.0",
     "apify-client": "^2.26.1",
     "docxtemplater": "^3.71.1",
